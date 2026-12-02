@@ -310,13 +310,29 @@ resource "google_storage_bucket" "artifacts" {
   force_destroy               = false
 
   # The rollout archives each clean PRE-MIGRATION snapshot here
-  # (snapshots/<timestamp>.db, written by CI). Retention is bounded: 90 days is
-  # far past any recovery horizon.
+  # (snapshots/<timestamp>.db, written by CI). A rollout's pre-migration copy is
+  # a rollback point, not an archive: 7 days is long enough to notice a bad
+  # migration and short enough that four 1.4 GB copies do not sit in the bucket
+  # for months. Recover can name any object in `snapshots/`; nothing reads one
+  # automatically.
   lifecycle_rule {
     action { type = "Delete" }
     condition {
-      age            = 90
+      age            = 7
       matches_prefix = ["snapshots/"]
+    }
+  }
+
+  # Build artifacts are content-addressed (<sha256>.tar.gz) and created by every
+  # release. A live box has already unpacked its artifact, and a reboot is a
+  # no-op (tools/deploy/box-bootstrap.sh), so nothing needs an old tarball. The
+  # flip deletes the artifact of the rollout it just completed; this rule is the
+  # backstop for a rollout that never reached a flip.
+  lifecycle_rule {
+    action { type = "Delete" }
+    condition {
+      age            = 7
+      matches_suffix = [".tar.gz"]
     }
   }
 }

@@ -38,7 +38,12 @@ The layout this all targets:
 ## 1. One-off prerequisites (console + local CLI)
 
 1. **Project + billing**: the `houses` GCP project (free tier: one e2-micro +
-   30 GB in us-west1/us-central1/us-east1).
+   30 GB in us-west1/us-central1/us-east1). Both boxes share that one free
+   e2-micro: the standby is STOPPED between rollouts (flip's housekeeping, or
+   `action=stand-down`) and replaced at the next rollout, so only the live box
+   runs. The three 30 GB disks still exceed the free 30 GB — the builder's disk
+   is idle between bakes — and that storage is the only remaining always-on
+   charge.
 2. **gcloud on your machine**:
    ```bash
    gcloud auth login
@@ -342,9 +347,14 @@ gh workflow run Release -f action=prepare
 # 4. the flip — the dispatch carries the approval input, and the job waits at
 #    the `production` environment gate for your reviewer approval
 gh workflow run Release -f action=flip -f approval=approved
+#    after the settle the flip also does the housekeeping: deletes the build
+#    artifact it used (the box has unpacked it, and a reboot is a no-op) and
+#    STOPS the abandoned box (the next rollout's standby). Its disk keeps the
+#    pre-flip database.
 
-# 5. something wrong? undo in one command (no DB restore: the rollout never
-#    writes the owner's database)
+# 5. something wrong? undo in one command — for a FAILED flip (the rollout
+#    never writes the owner's database). After a completed flip the abandoned
+#    box is stopped and its app frozen; bad DATA is undone with `recover`.
 gh workflow run Release -f action=rollback
 
 # 6. re-install onto the existing standby (no rebuild — a retry after a failed
@@ -352,10 +362,15 @@ gh workflow run Release -f action=rollback
 gh workflow run Release -f action=install -f artifact=gs://houses-artifacts/<sha256>.tar.gz
 # 7. the owner's data is not trustworthy? RECOVER onto a named object instead
 #    of carrying it forward — UNGATED (restore + review surface only). There is
-#    no default snapshot: a recover always names its source.
+#    no default snapshot: a recover always names its source, and it starts the
+#    standby if a previous flip stood it down.
 gh workflow run Release -f action=recover -f snapshot=gs://<bucket>/<object>.db
 #    then, after reviewing the served box, promote with the GATED flip (§7b):
 gh workflow run Release -f action=flip -f approval=approved
+
+# 8. an abandoned rollout never reached a flip and left the standby running?
+#    stand it down (the next rollout's provision replaces it):
+gh workflow run Release -f action=stand-down
 ```
 
 What each phase owns:
@@ -403,7 +418,7 @@ only legitimate way data lands is `prepare`.
 1. **freeze** the owner (`switch.sh --snapshot` stops the app, so nothing is lost
    between the copy and the flip),
 2. stream that snapshot to CI (it is archived as
-   `gs://houses-artifacts/snapshots/<timestamp>.db`, pruned after 90 days, before
+   `gs://houses-artifacts/snapshots/<timestamp>.db`, pruned after 7 days, before
    any migration runs),
 3. restore it onto the standby (`switch.sh --rebase`), verify `integrity_check`
    and the row count against the snapshot's own count,
@@ -454,7 +469,8 @@ the app builds the OAuth redirect from the hostname each request arrived on
 # 1. PREP (ungated): install the current artifact, write the production role
 #    URL, restore the named object, start the app, verify the surface serves.
 #    No traffic change; the owner is untouched and keeps serving production.
-gh workflow run Release -f action=recover -f snapshot=gs://houses-seed/latest.db
+#    Verify the object first: tools/deploy/verify-backup.sh <gs://...db>
+gh workflow run Release -f action=recover -f snapshot=gs://houses-artifacts/snapshots/<timestamp>.db
 
 # 2. review the FINAL box at https://houses-smoke.blueumbrella.net, then
 #    PROMOTE — the flip changes nothing on it:
@@ -470,11 +486,15 @@ never read.
 
 Choosing the source is a human decision made once, in the incident:
 
-- `gs://houses-seed/latest.db` — the human-validated seed (see §7). This is the
-  default and the usual answer.
+- A rollout's clean snapshot, `gs://houses-artifacts/snapshots/<timestamp>.db`
+  (kept for 7 days) — the PRE-MIGRATION copy `prepare` took. This is the usual
+  answer: it is the last known-clean production data.
 - A copy someone took deliberately, e.g. a database exported off a box before
   the problem appeared. Name it explicitly; the workflow takes exactly the
   object you name.
+
+There is no default and no seed object: `recover` requires `snapshot=`, and
+`verify-backup.sh` is what tells you an object is mechanically usable.
 
 Then: the recovered box is the owner. The abandoned box becomes the standby and
 the **next rollout replaces it** (`provision`), so its data cannot come back.
@@ -496,7 +516,7 @@ the settle window.
 | **no seed exists** | — (deleted 2026-10-27: it was a stale second copy that `prepare` overwrote, and its smoke proved nothing) | — |
 | a box's **live database** | that box's `/opt/houses/data/houses.db`, with each migration's clean pre-backup kept beside it as `<db>.pre-<migration>` | while the box exists (see `/opt/houses/RESTORED` for what it was last restored from) |
 | the LAN dev copy | `data/houses.db` on this machine | the development data — never a recovery source |
-| **the rollout's clean snapshots** | `gs://houses-artifacts/snapshots/<timestamp>.db` — every `prepare`'s PRE-MIGRATION live DB, archived before the runner migrates the restored copy | one per rollout, pruned after 90 days |
+| **the rollout's clean snapshots** | `gs://houses-artifacts/snapshots/<timestamp>.db` — every `prepare`'s PRE-MIGRATION live DB, archived before the runner migrates the restored copy | one per rollout, pruned after 7 days |
 | a deliberately chosen recovery source | any object the operator names and has verified — `recover` has no default | made by hand, for a specific recovery |
 
 Versioning and pruning are CONFIGURED on the buckets (GCS lifecycle), not a

@@ -264,8 +264,9 @@ what CI verified.
 **R2 — The app is stopped except when serving.** `install-artifact.sh` stops the
 app before it unpacks and stops it again after the smoke; `switch.sh --rebase`
 starts it only once the restored database is verified and migrated. Between
-rollouts the standby's app is stopped, and the box itself is replaced at the next
-rollout's start — no second stack, ever.
+rollouts the standby's app is stopped and the box itself is STOPPED (flip's
+housekeeping, or `action=stand-down`); the next rollout replaces it, and recover
+starts it from cold. A stopped box cannot run a second stack.
 **R3 — Contain memory per unit.** The systemd unit gets `MemoryMax=512M`,
 `MemoryHigh=384M`, `OOMScoreAdjust=-800`, `Restart=on-failure` and a
 `StartLimitIntervalSec/Burst` cap. An overrun kills ONE unit, never the guest; a
