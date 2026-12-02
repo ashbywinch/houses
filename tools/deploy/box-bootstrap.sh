@@ -49,6 +49,17 @@ export HOUSES_ROOT=/opt/houses
 ROOT=/opt/houses
 APP="$ROOT/app"
 
+log "0b. already provisioned? — this script runs on EVERY boot, the build runs ONCE"
+# A GCE startup script runs on every start. Without this guard a reboot re-fetched
+# the artifact and unpacked it over the running app, then failed at the "a fresh
+# box has no database" check. The marker is written at the end of the first boot,
+# so a reboot is a no-op: it must not depend on the artifact still existing (the
+# rollout deletes it once the box is live) and must not touch the installed tree.
+if [ -f "$ROOT/PROVISIONED" ]; then
+  log "already provisioned — reboot no-op: $(cat "$ROOT/PROVISIONED")"
+  exit 0
+fi
+
 log "1. preflight — the base image must carry the OS layer"
 # This box runs from `houses-base`, baked by tools/deploy/base-image.sh. The
 # bake installs MUST be verified here, NOT repeated: a bootstrap that apts is a

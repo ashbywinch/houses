@@ -208,9 +208,16 @@ resource "google_service_account" "box_deploy" {
 # owner's live snapshot).
 #
 # Re-bake: the workflow's `action=bake` (terraform apply -target/-replace
-# google_compute_instance.base_builder, then the image is recreated from its
-# finished disk). The boxes pick the new image up when they are next rebuilt.
+# google_compute_instance.base_builder[0] with bake_builder=true, then the image
+# is recreated from its finished disk, then the builder is destroyed). The boxes
+# pick the new image up when they are next rebuilt.
+# The bake builder exists ONLY while a bake runs. `count` is the switch: the
+# bake workflow applies with `-var bake_builder=true`, then destroys the
+# instance after the image is created. Every other apply (release/provision)
+# leaves it at 0, so the 30 GB disk does not sit idle between bakes — the disk
+# is the oven, and the `houses-base` image is the cake that is kept.
 resource "google_compute_instance" "base_builder" {
+  count        = var.bake_builder ? 1 : 0
   name         = "houses-base-builder"
   machine_type = var.machine_type
   zone         = var.zone
@@ -310,13 +317,29 @@ resource "google_storage_bucket" "artifacts" {
   force_destroy               = false
 
   # The rollout archives each clean PRE-MIGRATION snapshot here
-  # (snapshots/<timestamp>.db, written by CI). Retention is bounded: 90 days is
-  # far past any recovery horizon.
+  # (snapshots/<timestamp>.db, written by CI). A rollout's pre-migration copy is
+  # a rollback point, not an archive: 7 days is long enough to notice a bad
+  # migration and short enough that four 1.4 GB copies do not sit in the bucket
+  # for months. Recover can name any object in `snapshots/`; nothing reads one
+  # automatically.
   lifecycle_rule {
     action { type = "Delete" }
     condition {
-      age            = 90
+      age            = 7
       matches_prefix = ["snapshots/"]
+    }
+  }
+
+  # Build artifacts are content-addressed (<sha256>.tar.gz) and created by every
+  # release. A live box has already unpacked its artifact, and a reboot is a
+  # no-op (tools/deploy/box-bootstrap.sh), so nothing needs an old tarball. The
+  # flip deletes the artifact of the rollout it just completed; this rule is the
+  # backstop for a rollout that never reached a flip.
+  lifecycle_rule {
+    action { type = "Delete" }
+    condition {
+      age            = 7
+      matches_suffix = [".tar.gz"]
     }
   }
 }

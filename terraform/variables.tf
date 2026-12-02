@@ -16,6 +16,12 @@ variable "zone" {
 }
 
 
+variable "bake_builder" {
+  description = "Create the base-image builder. The bake workflow sets this true for the bake and destroys it once the image exists; every other apply leaves it false, so the 30 GB builder disk does not sit idle (and bill) between bakes."
+  type        = bool
+  default     = false
+}
+
 variable "base_image" {
   description = "The baked OS image every box is created from. Created by the Release workflow's bake action (not by terraform — an image must be taken from a finished disk); the boxes reference it by name. If the image does not exist the apply FAILS — run action=bake first; there is no stock-image fallback for a box."
   type        = string

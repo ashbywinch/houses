@@ -21,9 +21,11 @@
 # The source is always copied first (gsutil for an object, cp for a file), so
 # verification never mutates the backup.
 #
-# Where backups live: gs://houses-seed/ (the human-validated seed + its .meta),
-# and each box's own /opt/houses/data/houses.db while the box exists (see
-# /opt/houses/RESTORED for what the DB was last restored from).
+# Where backups live: the rollout snapshots in
+# gs://houses-artifacts/snapshots/ (kept 7 days), and each box's own
+# /opt/houses/data/houses.db while the box exists (see /opt/houses/RESTORED
+# for what the DB was last restored from). There is no seed object: recover
+# always names the source it is given.
 set -euo pipefail
 
 SRC="${1:?usage: verify-backup.sh <gs://.../object.db | /path/file.db>}"
