@@ -153,10 +153,22 @@ def test_every_rollout_rebuilds_the_standby_and_moves_the_certificate():
     assert (
         "needs: [resolve, build, provision, image-stale]" in workflow
     ), "install must follow the rebuild (and the image-drift gate)"
-    # The instance lifecycle belongs to Terraform; traffic is moved ONLY by the
-    # rules' target. A hand-run create/delete here would be the 2026-09-24 outage.
+    # Instance CREATION belongs to Terraform; traffic is moved ONLY by the
+    # rules' target. A hand-run create would be the 2026-09-24 outage class.
     assert "instances create" not in workflow
-    assert "instances delete" not in workflow
+    # DELETION is the free-tier housekeeping: only the box that is NOT the rule
+    # target, and only after the rollout settled. The live box must never be a
+    # delete argument (that is the incident this test exists to prevent).
+    flip = _job_block(workflow, "flip")
+    assert 'gcloud compute instances delete "$ABANDONED"' in flip
+    assert 'instances delete "$LIVE"' not in flip
+    assert flip.index("SETTLE VERIFIED") < flip.index("instances delete"), (
+        "the abandoned box may only be deleted after the settle"
+    )
+    stand_down = _job_block(workflow, "stand-down")
+    assert 'gcloud compute instances delete "$STANDBY"' in stand_down
+    for job in ("prepare", "recover", "rollback", "provision", "bake", "scaffold", "diagnose"):
+        assert "instances delete" not in _job_block(workflow, job), f"{job} deletes an instance"
 
 
 def test_traffic_moving_jobs_fail_closed_without_the_human_approval():
@@ -210,7 +222,12 @@ def test_no_job_may_both_restore_a_db_and_flip_traffic():
     # hostname while the box already carries its production role URL.
     assert "install-artifact.sh" in rec
     assert "needs.build.outputs.artifact" in rec
-    assert "needs: [resolve, build]" in WORKFLOW.read_text()
+    needs_line = next(line for line in rec.splitlines() if line.strip().startswith("needs:"))
+    assert all(dep in needs_line for dep in ("resolve", "build", "provision")), (
+        "recover provisions a fresh standby (it is deleted between rollouts) "
+        "and still builds the artifact"
+    )
+    assert "flip" not in needs_line
     assert "switch.sh --public-url https://houses.blueumbrella.net" in rec, "the box is FINAL before approval"
     assert "houses-smoke.blueumbrella.net" in rec, "the reviewer views it at the smoke hostname"
     assert "forwarding-rules" not in rec and "set-target" not in rec
