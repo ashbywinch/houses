@@ -117,7 +117,7 @@ The cutover job — the only job that moves traffic — runs under `environment:
 
 **Standby app lifecycle (explicit):** install-smoke: stopped → start → health/smoke → stop. Waiting: stopped. Cutover: stopped → [restore, recheck] → start → set-target → verify/settle (running). No step writes the standby DB while the runner operates on it; on any smoke failure the standby is already stopped and stays stopped.
 
-**Role cycle (post-flip):** after settle, the previous owner idles as the next rollout's standby. The next rollout rebuilds it from the artifact at its own start (never at a cutover); the workflow's rebuild guard refuses to touch whichever resource the rule currently targets. Nothing is "discarded" at flip time.
+**Role cycle (post-flip):** after settle, the previous owner is DELETED (instance + disk) — the new owner holds the data, and the next rollout builds a fresh standby from the artifact (never at a cutover). The workflow's rebuild guard refuses to touch whichever resource the rule currently targets. Nothing the new owner needs is "discarded" at flip time.
 
 **Rollback** is the same command in reverse: `set-target` back to the previous owner. No DB restore — the owner's database was never written by the rollout. The per-box flip, ACTIVE/PREVIOUS markers, and the pre-flip snapshot machinery are removed in Phase 2.
 
@@ -146,7 +146,7 @@ The cutover job — the only job that moves traffic — runs under `environment:
 - **Reproducibility:** the installed artifact sha answers "what is this box"; the SEED file answers "what did it start from".
 - **Declared infra:** `terraform show`/`plan` = what should exist; drift is a finding, not a mystery.
 - **Escape hatches:** serial console + startup-script logs when SSH is unreachable; gcloud for rule target and instance status.
-- **Recovery, by layer (Phase 2 unless stated):** rehearsal fails → release aborts, standby stays stopped. Flip fails → `set-target` back (the owner never changed, so no restore exists). Standby broken → rebuild it from the artifact at the next rollout. Owner broken → rebuild it as a standby and `set-target` back, or re-provision from the trusted seed. *Phase 1:* a failed flip restores the pre-flip snapshot and the old side, per the existing single-box discipline.
+- **Recovery, by layer (Phase 2 unless stated):** rehearsal fails → release aborts, the fresh standby is left for the retry (delete it with `action=stand-down` if abandoning). Flip fails → `set-target` back (the owner never changed, so no restore exists). Standby broken → rebuild it from the artifact at the next rollout. Owner broken → rebuild it as a standby and `set-target` back, or re-provision from the trusted seed. *Phase 1:* a failed flip restores the pre-flip snapshot and the old side, per the existing single-box discipline.
 
 ## Acceptance criteria
 

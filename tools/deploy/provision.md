@@ -38,12 +38,11 @@ The layout this all targets:
 ## 1. One-off prerequisites (console + local CLI)
 
 1. **Project + billing**: the `houses` GCP project (free tier: one e2-micro +
-   30 GB in us-west1/us-central1/us-east1). Both boxes share that one free
-   e2-micro: the standby is STOPPED between rollouts (flip's housekeeping, or
-   `action=stand-down`) and replaced at the next rollout, so only the live box
-   runs. The three 30 GB disks still exceed the free 30 GB — the builder's disk
-   is idle between bakes — and that storage is the only remaining always-on
-   charge.
+   30 GB in us-west1/us-central1/us-east1). Only the live box runs: the standby
+   is DELETED between rollouts (flip's housekeeping, or `action=stand-down`) and
+   built again at the next rollout, and the builder exists only during a bake.
+   That leaves one 30 GB disk — inside the free 30 GB — so the project has no
+   always-on compute or disk charge.
 2. **gcloud on your machine**:
    ```bash
    gcloud auth login
@@ -349,8 +348,8 @@ gh workflow run Release -f action=prepare
 gh workflow run Release -f action=flip -f approval=approved
 #    after the settle the flip also does the housekeeping: deletes the build
 #    artifact it used (the box has unpacked it, and a reboot is a no-op) and
-#    STOPS the abandoned box (the next rollout's standby). Its disk keeps the
-#    pre-flip database.
+#    DELETES the abandoned box and its disk. The new owner holds the data; the
+#    next rollout builds a fresh standby.
 
 # 5. something wrong? undo in one command — for a FAILED flip (the rollout
 #    never writes the owner's database). After a completed flip the abandoned
@@ -369,7 +368,7 @@ gh workflow run Release -f action=recover -f snapshot=gs://<bucket>/<object>.db
 gh workflow run Release -f action=flip -f approval=approved
 
 # 8. an abandoned rollout never reached a flip and left the standby running?
-#    stand it down (the next rollout's provision replaces it):
+#    delete it (the next rollout's provision builds a fresh one):
 gh workflow run Release -f action=stand-down
 ```
 
@@ -450,9 +449,9 @@ later".
 
 Recovery is TWO steps, and the split is the point: **everything that touches
 the box happens BEFORE the approval**. `action=recover` is ungated PREP — it
-installs the current artifact (app + tooling), writes the FINAL production
-role URL, restores the named object, starts the app and waits until the
-review surface actually serves. The approval then
+provisions a fresh standby, installs the current artifact (app + tooling), writes
+the FINAL production role URL, restores the named object, starts the app and
+waits until the review surface actually serves. The approval then
 comes at the flip, which moves the traffic rules and retires the smoke relay
 — and touches nothing on the approved box (2026-10-02: recover used to
 restore AFTER its gate; 2026-10-03: the flip used to install tooling and
@@ -496,8 +495,10 @@ Choosing the source is a human decision made once, in the incident:
 There is no default and no seed object: `recover` requires `snapshot=`, and
 `verify-backup.sh` is what tells you an object is mechanically usable.
 
-Then: the recovered box is the owner. The abandoned box becomes the standby and
-the **next rollout replaces it** (`provision`), so its data cannot come back.
+Then: the recovered box is the owner. The abandoned box is deleted by the flip,
+so its data cannot come back. Because the standby is deleted between rollouts,
+`recover` builds a fresh one first — an incident pays that box build before the
+restore.
 Note that `rollback` is NOT the undo here — it would move traffic back onto the
 data you just abandoned; the undo is another recovery — `recover` then `flip` —
 with a different object.

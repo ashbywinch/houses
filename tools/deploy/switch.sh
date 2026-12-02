@@ -357,8 +357,8 @@ if [ "$ACTION" = "--smoke-relay" ]; then
   CADDYFILE=/etc/caddy/Caddyfile
   [ -f "$CADDYFILE" ] || { mark "FAILED: no Caddyfile — --smoke-relay is only valid on a Caddy host"; exit 1; }
   if [ "$TARGET_IP" = "off" ]; then
-    # remove the smoke block entirely (post-flip: the standby must never mirror
-    # production, and its app is stopped until the next rollout builds it)
+    # remove the smoke block entirely (post-flip: the abandoned box must never
+    # mirror production, and the housekeeping step deletes it)
     sudo sed -i '/# The human review surface/,/^}/d' "$CADDYFILE" 2>/dev/null || sed -i '/# The human review surface/,/^}/d' "$CADDYFILE"
     mark "smoke relay removed"
   else

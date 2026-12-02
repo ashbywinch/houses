@@ -34,12 +34,12 @@ permissions:
 #               restarts to read it), retires the smoke relay, stops the
 #               abandoned box's app, points the L4 rules at the approved box,
 #               and watches public health through the settle window. After the
-#               settle it removes that rollout's build artifact and stands the
-#               abandoned box down (stop, not delete — its disk is kept).
-#   stand-down — stop the STANDBY box (the non-target instance). The next
-#               rollout's provision replaces it and recover starts it, so a
-#               stopped standby is a supported state; it is also what flip does
-#               automatically after a successful rollout.
+#               settle it removes that rollout's build artifact and deletes the
+#               abandoned box (instance + disk).
+#   stand-down — DELETE the STANDBY box (the non-target instance and its disk).
+#               provision builds one at the next rollout and recover provisions
+#               one first, so an absent standby is a supported state; flip does
+#               this automatically after a successful rollout.
 #   diagnose  — read-only state dump of BOTH boxes.
 #   scaffold  — one-time, GREENFIELD only: the two boxes + target instances +
 #               the L4 rules, when no rules exist yet. Requires houses-base
@@ -687,21 +687,18 @@ jobs:
             *) echo "no provisioned artifact on $LIVE (recover path?) — lifecycle will collect it" ;;
           esac
 
-          # The abandoned box is the next rollout's standby. Its app is already
-          # stopped and its disk keeps the pre-flip database, so stop the VM: the
-          # idle box is what was billing. provision replaces it at the next
-          # rollout, and recover starts it if an incident needs it.
-          STATUS=$(gcloud compute instances describe "$ABANDONED" --zone "$ZONE" --project "$PROJECT" --format='value(status)')
-          if [ "$STATUS" = "RUNNING" ]; then
-            gcloud compute instances stop "$ABANDONED" --zone "$ZONE" --project "$PROJECT" --quiet
-          fi
-          echo "stood down $ABANDONED (was $STATUS); its disk and pre-flip DB are kept"
+          # The abandoned box is not needed: the new owner has the data and the
+          # next rollout builds a standby from scratch. DELETE it (the boot disk
+          # goes with it) so the 30 GB does not bill. `provision` recreates the
+          # standby at the next rollout; `recover` provisions one first.
+          gcloud compute instances delete "$ABANDONED" --zone "$ZONE" --project "$PROJECT" --quiet
+          echo "deleted abandoned box $ABANDONED and its disk; the new owner holds the data"
       - name: Record the outcome
         if: always()
         run: |
           echo "approved box: ${{ needs.resolve.outputs.standby }} (was the smoke surface; now production)"
-          echo "abandoned box: ${{ needs.resolve.outputs.owner }} (app stopped, relay retired, VM stood down — its disk keeps the pre-flip DB)"
-          echo "Rollback (if needed): gh workflow run Release -f action=rollback -f ref=main"
+          echo "abandoned box: ${{ needs.resolve.outputs.owner }} (relay retired, box and disk deleted — the new owner holds the data)"
+          echo "Rollback is for a FAILED flip only: the abandoned box is deleted here, so a completed flip is undone with recover + flip."
 
   # ── recover: RESTORE-only rollout PREP from a NAMED OBJECT (UNGATED) ──
   #
@@ -719,12 +716,13 @@ jobs:
   # recover used to restore AFTER its approval gate and then flip — the box
   # that went live was never the one approved; the split IS the invariant.
   recover:
-    needs: [resolve, build]
-    if: ${{ inputs.action == 'recover' && needs.resolve.outputs.consistent == 'true' }}
+    needs: [resolve, build, provision]
+    if: ${{ inputs.action == 'recover' && needs.resolve.outputs.consistent == 'true' && needs.provision.result == 'success' }}
     runs-on: ubuntu-latest
     env:
       BOX_USER: ${{ secrets.BOX_USER }}
       BOX_SSH_KEY: ${{ secrets.BOX_SSH_KEY }}
+      STANDBY_IP: ${{ needs.provision.outputs.standby_ip }}
       SOURCE: ${{ inputs.snapshot }}
     steps:
       - name: Guard — never recover onto the box that owns the traffic
@@ -740,36 +738,10 @@ jobs:
           esac
           echo "preparing ${{ needs.resolve.outputs.standby }} from $SOURCE"
           echo "::warning::the owner (${{ needs.resolve.outputs.owner }}) is NOT read — its data is being abandoned, and every write since $SOURCE is lost"
-      - name: Authenticate gcloud
+      - name: Note — provision rebuilt a fresh standby
         run: |
-          set -euo pipefail
-          printf '%s\n' "$GOOGLE_SA_KEY" | base64 -d > /tmp/sa.json
-          gcloud auth activate-service-account --key-file=/tmp/sa.json >/dev/null 2>&1
-          rm -f /tmp/sa.json
-        env:
-          GOOGLE_SA_KEY: ${{ secrets.GOOGLE_SA_KEY }}
-      - name: Ensure the standby is running (it is stood down between rollouts)
-        run: |
-          set -euo pipefail
-          PROJECT="${{ vars.GCP_PROJECT || 'houses-498215' }}"
-          ZONE="${{ vars.GCP_ZONE || 'us-west1-a' }}"
-          STANDBY="${{ needs.resolve.outputs.standby }}"
-          STATUS=$(gcloud compute instances describe "$STANDBY" --zone "$ZONE" --project "$PROJECT" --format='value(status)')
-          if [ "$STATUS" != "RUNNING" ]; then
-            echo "standby $STANDBY is $STATUS — starting it (recover is the incident path and must work from cold)"
-            gcloud compute instances start "$STANDBY" --zone "$ZONE" --project "$PROJECT" --quiet
-          fi
-          IP=""
-          for _ in $(seq 1 60); do
-            STATUS=$(gcloud compute instances describe "$STANDBY" --zone "$ZONE" --project "$PROJECT" --format='value(status)' 2>/dev/null || true)
-            IP=$(gcloud compute instances describe "$STANDBY" --zone "$ZONE" --project "$PROJECT" \
-              --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null || true)
-            [ "$STATUS" = "RUNNING" ] && [ -n "$IP" ] && break
-            sleep 5
-          done
-          [ -n "$IP" ] || { echo "::error::$STANDBY did not get an address after start"; exit 1; }
-          echo "STANDBY_IP=$IP" >> "$GITHUB_ENV"
-          echo "standby $STANDBY is RUNNING at $IP"
+          echo "recover rebuilt ${{ needs.resolve.outputs.standby }} from the current artifact"
+          echo "(the standby is deleted between rollouts, so it is provisioned afresh before the restore)"
       - name: Install the current artifact on the standby (app + tooling)
         run: |
           set -euo pipefail
@@ -898,11 +870,11 @@ jobs:
           exit 1
         timeout-minutes: 10
 
-  # ── stand the idle standby down (the free-tier lever) ─────────────────
+  # ── remove the idle standby (the free-tier lever) ─────────────────────
   # The standby is only needed while a rollout is being prepared. Provision
-  # replaces it at the next rollout and recover starts it, so a stopped standby
-  # is a supported state. flip runs this automatically after a successful
-  # rollout; this action exists for an abandoned rollout that never reached one.
+  # builds it at the next rollout and recover provisions one first, so a
+  # missing standby is a supported state. flip does this automatically after a
+  # successful rollout; this action exists for an abandoned rollout.
   stand-down:
     needs: [resolve]
     if: ${{ inputs.action == 'stand-down' && needs.resolve.outputs.consistent == 'true' }}
@@ -916,7 +888,7 @@ jobs:
           rm -f /tmp/sa.json
         env:
           GOOGLE_SA_KEY: ${{ secrets.GOOGLE_SA_KEY }}
-      - name: Stop the standby (the non-target box)
+      - name: Delete the standby (the non-target box and its disk)
         run: |
           set -euo pipefail
           PROJECT="${{ vars.GCP_PROJECT || 'houses-498215' }}"
@@ -926,13 +898,12 @@ jobs:
             echo "::error::resolve did not identify a standby distinct from the owner"
             exit 1
           fi
-          STATUS=$(gcloud compute instances describe "$STANDBY" --zone "$ZONE" --project "$PROJECT" --format='value(status)')
-          if [ "$STATUS" = "RUNNING" ]; then
-            gcloud compute instances stop "$STANDBY" --zone "$ZONE" --project "$PROJECT" --quiet
+          if gcloud compute instances describe "$STANDBY" --zone "$ZONE" --project "$PROJECT" >/dev/null 2>&1; then
+            gcloud compute instances delete "$STANDBY" --zone "$ZONE" --project "$PROJECT" --quiet
+            echo "deleted standby $STANDBY and its disk"
           else
-            echo "$STANDBY is already $STATUS"
+            echo "standby $STANDBY does not exist — nothing to remove"
           fi
-          echo "standby stood down: $STANDBY (disk kept; provision replaces it, recover starts it)"
 
   # ── rebuild a box from the artifact (replace-not-repair) ──────────────
   provision:
@@ -948,7 +919,7 @@ jobs:
     # the chain re-bakes on drift: a bake that ran must have succeeded
     # Part of every rollout (a fresh box per rollout — replace-not-repair), and
     # standalone for a box that needs rebuilding between rollouts.
-    if: ${{ always() && needs.resolve.result == 'success' && needs.build.result == 'success' && needs.image-stale.result == 'success' && (inputs.action == 'provision' || github.event_name == 'push' || inputs.action == 'release') }}
+    if: ${{ always() && needs.resolve.result == 'success' && needs.build.result == 'success' && needs.image-stale.result == 'success' && (inputs.action == 'provision' || github.event_name == 'push' || inputs.action == 'release' || inputs.action == 'recover') }}
     runs-on: ubuntu-latest
     outputs:
       # The rebuilt instance's address is NEW (ephemeral) — everything downstream
@@ -995,6 +966,15 @@ jobs:
           KEY=$( [ "$REBUILD" = "houses" ] && echo house || echo standby )
           cd terraform
           terraform init -input=false
+          # The standby is deleted between rollouts, so it may not exist. A
+          # -replace on a missing resource is a create; skip the flag when there
+          # is nothing to replace so the plan is unambiguous.
+          REPLACE=()
+          if gcloud compute instances describe "$REBUILD" --zone "$ZONE" --project "$PROJECT" >/dev/null 2>&1; then
+            REPLACE=(-replace "google_compute_instance.box[\"$KEY\"]")
+          else
+            echo "standby $REBUILD does not exist — creating it"
+          fi
           terraform apply -auto-approve -input=false \
             -var "project=$PROJECT" \
             -var "region=$REGION" \
@@ -1004,7 +984,7 @@ jobs:
             -var "provision_ref=${{ github.event_name == 'push' && github.ref_name || inputs.ref || 'main' }}" \
             -var "provision_artifact=$ARTIFACT" \
             -var "live_instance=${{ needs.resolve.outputs.owner }}" \
-            -replace "google_compute_instance.box[\"$KEY\"]"
+            "${REPLACE[@]}"
         env:
           DEPLOY_PUBKEY: ${{ secrets.DEPLOY_PUBKEY }}
         timeout-minutes: 30
@@ -1115,11 +1095,12 @@ jobs:
               -var "region=$REGION" \
               -var "zone=$ZONE" \
               -var "machine_type=e2-small" \
+              -var "bake_builder=true" \
               -var "operator_ssh_public_key_path=/tmp/operator.pub" \
               -var "deploy_pubkey=$DEPLOY_PUBKEY" \
               -var "provision_ref=${{ github.event_name == 'push' && github.ref_name || inputs.ref || 'main' }}" \
-              -target=google_compute_instance.base_builder \
-              -replace=google_compute_instance.base_builder 2>&1); then
+              -target='google_compute_instance.base_builder[0]' \
+              -replace='google_compute_instance.base_builder[0]' 2>&1); then
               ok=1
               break
             fi
@@ -1190,6 +1171,32 @@ jobs:
             --format='value(name,status,diskSizeGb)'
           echo "base image ready: boxes built from now on use it"
         timeout-minutes: 20
+      - name: Destroy the builder (the disk is the oven, not the cake)
+        if: success()
+        run: |
+          set -euo pipefail
+          PROJECT="${{ vars.GCP_PROJECT || 'houses-498215' }}"
+          ZONE="${{ vars.GCP_ZONE || 'us-west1-a' }}"
+          REGION="${ZONE%-*}"
+          cd terraform
+          # The image now owns the OS layer. The builder's 30 GB disk is not the
+          # image and is not needed until the next bake, so remove it rather than
+          # paying for it all month. bake_builder=true keeps the target in the
+          # configuration for this destroy; the next action=bake recreates it
+          # from the stock image.
+          terraform destroy -auto-approve -input=false \
+            -var "project=$PROJECT" \
+            -var "region=$REGION" \
+            -var "zone=$ZONE" \
+            -var "machine_type=e2-small" \
+            -var "operator_ssh_public_key_path=/tmp/operator.pub" \
+            -var "deploy_pubkey=$DEPLOY_PUBKEY" \
+            -var "provision_ref=${{ github.event_name == 'push' && github.ref_name || inputs.ref || 'main' }}" \
+            -var "bake_builder=true" \
+            -target='google_compute_instance.base_builder[0]'
+        env:
+          DEPLOY_PUBKEY: ${{ secrets.DEPLOY_PUBKEY }}
+        timeout-minutes: 10
 
   # ── the one-time greenfield scaffold ──────────────────────────────────
   # The workflow's resolve step needs both boxes, both target instances and
@@ -1272,6 +1279,10 @@ jobs:
           chmod 600 /tmp/deploy.key
           for box in "owner:${{ needs.resolve.outputs.owner_ip }}" "standby:${{ needs.resolve.outputs.standby_ip }}"; do
             NAME=${box%%:*}; IP=${box#*:}
+            if [ -z "$IP" ]; then
+              echo "############ $NAME (absent — the standby is deleted between rollouts) ############"
+              continue
+            fi
             echo "############ $NAME ($IP) ############"
             ssh -i /tmp/deploy.key -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new \
               -o ServerAliveInterval=30 -o ServerAliveCountMax=120 \
